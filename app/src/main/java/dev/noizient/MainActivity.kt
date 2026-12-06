@@ -1,9 +1,12 @@
 package dev.noizient
 
+import android.animation.ValueAnimator
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.Intent
 import android.content.res.ColorStateList
+import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.ClipDrawable
@@ -35,10 +38,9 @@ class MainActivity : Activity() {
     private lateinit var selected: Mode
     private lateinit var page: LinearLayout
     private lateinit var status: TextView
-    private lateinit var play: Button
-    private lateinit var stop: Button
-    private lateinit var like: Button
-    private lateinit var dislike: Button
+    private lateinit var play: IconButton
+    private lateinit var like: LinearLayout
+    private lateinit var dislike: LinearLayout
     private enum class Screen { HISTORY, SESSION, PLAYER, QUICK, MIX }
     private var screen = Screen.PLAYER
     private val expandedLayers = mutableSetOf<Int>()
@@ -48,6 +50,11 @@ class MainActivity : Activity() {
     private var sliderTouch = false
     private var displayedSession: PlaybackService? = null
     private var feedback: String? = null
+    private var ratingFeedback: Runnable? = null
+    private var visualizer: SoundVisualization? = null
+    private var moving = false
+    private var shownMode = Mode.Focus
+    private val motion get() = ValueAnimator.areAnimatorsEnabled()
     private var feedbackView: TextView? = null
     private var pending: Mode? = null
     private var waitingUntil = 0L
@@ -73,20 +80,16 @@ class MainActivity : Activity() {
             }
             if (displayedSession !== live) {
                 displayedSession = live
-                rebuildMixer()
+                if (!moving) rebuildMixer()
             }
             if (live != null) waitingUntil = 0
             val busy = pending != null || android.os.SystemClock.uptimeMillis() < waitingUntil
             play.isEnabled = !busy
-            if (::stop.isInitialized) stop.isEnabled = live != null
             val active = live?.takeIf { it.mode == selected }
-            like.isEnabled = active != null
-            dislike.isEnabled = active != null
-            play.text = when {
-                busy -> "準備中"
-                active?.playing == true -> "停止"
-                else -> "再生"
-            }
+            updateRatingButtons(active != null)
+            play.update(if (active?.playing == true) "stop" else "play",
+                if (busy) "準備中" else if (active?.playing == true) "停止" else if (active != null) "再開" else "再生")
+            visualizer?.refresh(active?.playing == true, values())
             status.text = when {
                 active != null -> {
                     val state = when {
@@ -111,6 +114,7 @@ class MainActivity : Activity() {
         store = Store(this)
         selected = PlaybackService.current?.takeIf { it.active }?.mode ?: store.mode
         screen = savedInstanceState?.getString("screen")?.let { runCatching { Screen.valueOf(it) }.getOrNull() } ?: Screen.PLAYER
+        shownMode = selected
         buildPage()
     }
 
@@ -126,6 +130,7 @@ class MainActivity : Activity() {
 
     override fun onStop() {
         handler.removeCallbacks(ticker)
+        visualizer?.refresh(false, values())
         super.onStop()
     }
 
@@ -152,7 +157,7 @@ class MainActivity : Activity() {
     }
 
     private fun heading(value: String) = text(value, 19f).apply {
-        setTypeface(null, Typeface.BOLD)
+        setTypeface(null, Typeface.NORMAL)
         if (Build.VERSION.SDK_INT >= 28) isAccessibilityHeading = true
         setPadding(0, 0, 0, dp(10))
     }
@@ -198,21 +203,28 @@ class MainActivity : Activity() {
     }
 
     private fun navigate(next: Screen) {
-        if (next == screen) return
+        if (next == screen || moving) return
         val direction = if (next.ordinal > screen.ordinal) 1 else -1
-        screen = next
-        render(direction)
+        screen = Screen.entries[screen.ordinal + direction]
+        render(direction) { if (screen != next) navigate(next) }
     }
 
+    @Suppress("DEPRECATION")
     private fun buildPage() {
-        window.statusBarColor = canvas
-        window.navigationBarColor = canvas
-        window.decorView.systemUiVisibility = 0
+        window.statusBarColor = Color.TRANSPARENT
+        window.navigationBarColor = Color.TRANSPARENT
+        window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_LAYOUT_STABLE or
+            View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
         root = FrameLayout(this).apply {
             setBackgroundColor(canvas)
-            if (Build.VERSION.SDK_INT >= 35) setOnApplyWindowInsetsListener { view, insets ->
-                val bars = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
-                view.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+            setOnApplyWindowInsetsListener { view, insets ->
+                if (Build.VERSION.SDK_INT >= 30) {
+                    val bars = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
+                    view.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+                } else {
+                    view.setPadding(insets.systemWindowInsetLeft, insets.systemWindowInsetTop,
+                        insets.systemWindowInsetRight, insets.systemWindowInsetBottom)
+                }
                 insets
             }
         }
@@ -220,35 +232,47 @@ class MainActivity : Activity() {
         render(0)
     }
 
-    private fun render(direction: Int) {
-        val previous = if (root.childCount > 0) root.getChildAt(root.childCount - 1) else null
-        val scroll = ScrollView(this).apply { isFillViewport = true; setBackgroundColor(canvas) }
+    private fun render(direction: Int, finished: () -> Unit = {}) {
+        val previous = root.getChildAt(root.childCount - 1)
+        val scroll = ScrollView(this).apply {
+            isFillViewport = true
+            setBackgroundColor(canvas)
+            isVerticalScrollBarEnabled = false
+        }
         page = column().apply { setPadding(dp(24), dp(8), dp(24), dp(24)) }
         scroll.addView(page, FrameLayout.LayoutParams(-1, -2))
-        root.addView(scroll)
-        if (previous != null && direction != 0) {
-            val distance = resources.displayMetrics.widthPixels.toFloat()
-            scroll.translationX = direction * distance
-            scroll.animate().translationX(0f).setDuration(260).start()
-            previous.animate().translationX(-direction * distance).setDuration(260).withEndAction { root.removeView(previous) }.start()
-        } else if (previous != null) root.removeView(previous)
+        root.addView(scroll, FrameLayout.LayoutParams(-1, -1))
+        visualizer = null
+        feedbackView = null
         val header = row()
-        header.addView(text(if (screen == Screen.PLAYER) "noizient" else when (screen) {
-            Screen.HISTORY -> "History"; Screen.SESSION -> "Session"; Screen.QUICK -> "Quick Mix"; Screen.MIX -> "Sound Mix"; else -> "noizient"
-        }, 21f).apply { typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL) }, LinearLayout.LayoutParams(0, -2, 1f))
-        if (screen != Screen.PLAYER) header.addView(flat("‹ Player") { navigate(Screen.PLAYER) })
-        else header.addView(flat("履歴") { navigate(Screen.HISTORY) })
+        if (screen.ordinal > 0 && screen != Screen.PLAYER) {
+            header.addView(icon("left", screenName(Screen.entries[screen.ordinal - 1])) {
+                navigate(Screen.entries[screen.ordinal - 1])
+            }, square(48))
+        }
+        header.addView(text(screenName(screen), 22f).apply {
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            if (Build.VERSION.SDK_INT >= 28) isAccessibilityHeading = true
+        }, LinearLayout.LayoutParams(0, -2, 1f))
+        if (screen == Screen.PLAYER) header.addView(icon("history", "履歴") { navigate(Screen.HISTORY) }, square(48))
+        else if (screen.ordinal < Screen.entries.lastIndex) {
+            header.addView(icon("right", screenName(Screen.entries[screen.ordinal + 1])) {
+                navigate(Screen.entries[screen.ordinal + 1])
+            }, square(48))
+        }
         page.addView(header)
-        // Keep transport references available on every screen; the service owns audio state.
-        status = text("停止中", 14f, quiet)
-        play = flat("再生") { togglePlayback() }
-        stop = flat("停止") { PlaybackService.current?.end() }
-        like = flat("好き") { rate(1) }
-        dislike = flat("苦手") { rate(-1) }
+        status = text("停止中", 14f, quiet).apply { fontFeatureSettings = "tnum" }
+        play = transport()
+        like = auxiliary("like", "好き") { rate(1) }
+        dislike = auxiliary("dislike", "苦手") { rate(-1) }
+        val active = PlaybackService.current?.takeIf { it.active && it.mode == selected }
+        updateRatingButtons(active != null)
+        play.update(if (active?.playing == true) "stop" else "play",
+            if (active?.playing == true) "停止" else if (active != null) "再開" else "再生")
         if (screen != Screen.PLAYER) {
             page.addView(row().apply {
                 addView(status, LinearLayout.LayoutParams(0, -2, 1f))
-                addView(play)
+                addView(play, square(48))
             })
         }
         when (screen) {
@@ -258,98 +282,371 @@ class MainActivity : Activity() {
             Screen.MIX -> mixPage()
             Screen.HISTORY -> historyPage()
         }
+        if (direction == 0 && previous is ScrollView && previous.scrollY != 0) {
+            val offset = previous.scrollY
+            scroll.post { scroll.scrollTo(0, offset) }
+        }
+        if (previous != null && direction != 0 && motion && root.width > 0) {
+            moving = true
+            previous.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+            val distance = (root.width - root.paddingLeft - root.paddingRight).toFloat()
+            scroll.translationX = direction * distance
+            scroll.animate().translationX(0f).setDuration(260).withEndAction {
+                root.removeView(previous)
+                moving = false
+                finished()
+            }.start()
+            previous.animate().translationX(-direction * distance).setDuration(260).start()
+        } else {
+            if (previous != null) root.removeView(previous)
+            finished()
+        }
+    }
+
+    private fun screenName(screen: Screen) = when (screen) {
+        Screen.HISTORY -> "History"
+        Screen.SESSION -> "Session"
+        Screen.PLAYER -> "noizient"
+        Screen.QUICK -> "Quick Mix"
+        Screen.MIX -> "Sound Mix"
     }
 
     private fun values() = PlaybackService.current?.takeIf { it.active && it.mode == selected }?.values ?: store.values(selected)
-    private fun labels() = if (selected == Mode.Focus) listOf("持続音", "ざわめき", "脈動") else listOf("低い響き", "背景の質感", "チャイム")
+    private fun labels() = mixLabels(selected)
+    private fun mixLabels(mode: Mode) = if (mode == Mode.Focus) listOf("持続音", "ざわめき", "脈動") else listOf("低い響き", "背景の質感", "チャイム")
+    private fun updateRatingButtons(enabled: Boolean) {
+        if (like.isEnabled == enabled && dislike.isEnabled == enabled) return
+        like.isEnabled = enabled
+        dislike.isEnabled = enabled
+        like.alpha = if (enabled) 1f else .64f
+        dislike.alpha = like.alpha
+    }
+
     private fun rate(sign: Int) {
         if (PlaybackService.current?.takeIf { it.mode == selected }?.rating(sign) == true) {
             feedback = if (sign > 0) "「好き」を記録しました" else "「苦手」を記録しました"
             feedbackView?.text = feedback
-            status.announceForAccessibility(feedback)
+            val button = (if (sign > 0) like else dislike).getChildAt(0) as IconButton
+            val label = if (sign > 0) "好き" else "苦手"
+            val glyph = if (sign > 0) "like" else "dislike"
+            button.update("check", label)
+            ratingFeedback?.let(handler::removeCallbacks)
+            ratingFeedback = Runnable {
+                feedback = null
+                feedbackView?.text = ""
+            }.also { handler.postDelayed(it, 1200) }
+            handler.postDelayed({ button.update(glyph, label) }, 1200)
+        }
+    }
+
+    private fun square(size: Int) = LinearLayout.LayoutParams(dp(size), dp(size))
+
+    private inner class IconButton(private var glyph: String, label: String, private val color: Int) :
+        android.widget.ImageButton(this@MainActivity) {
+        private val pen = Paint(Paint.ANTI_ALIAS_FLAG)
+        private val path = Path()
+
+        init {
+            contentDescription = label
+            isSoundEffectsEnabled = false
+        }
+
+        fun update(next: String, label: String) {
+            if (contentDescription != label) contentDescription = label
+            if (glyph == next) return
+            glyph = next
+            invalidate()
+            if (motion && isShown) {
+                scaleX = .92f
+                scaleY = .92f
+                animate().scaleX(1f).scaleY(1f).setDuration(150).start()
+            }
+        }
+
+        override fun onDraw(canvas: android.graphics.Canvas) {
+            super.onDraw(canvas)
+            val size = dp(if (width >= dp(70) && (glyph == "play" || glyph == "stop")) 32 else 22).toFloat()
+            canvas.save()
+            canvas.translate((width-size)/2, (height-size)/2)
+            canvas.scale(size/24, size/24)
+            pen.color = color
+            pen.alpha = if (isEnabled) 255 else 105
+            pen.strokeWidth = 1.65f
+            pen.strokeCap = Paint.Cap.ROUND
+            pen.strokeJoin = Paint.Join.ROUND
+            pen.style = Paint.Style.STROKE
+            fun line(x: Float, y: Float, endX: Float, endY: Float) = canvas.drawLine(x, y, endX, endY, pen)
+            fun polygon(vararg coordinates: Float) {
+                path.rewind()
+                path.moveTo(coordinates[0], coordinates[1])
+                for (i in 2 until coordinates.size step 2) path.lineTo(coordinates[i], coordinates[i+1])
+                path.close()
+                canvas.drawPath(path, pen)
+            }
+            when (glyph) {
+                "play" -> {
+                    pen.style = Paint.Style.FILL
+                    polygon(8f, 4f, 21f, 12f, 8f, 20f)
+                }
+                "stop" -> {
+                    pen.style = Paint.Style.FILL
+                    canvas.drawRoundRect(5f, 5f, 19f, 19f, 1.5f, 1.5f, pen)
+                }
+                "left", "right", "down", "up" -> {
+                    canvas.rotate(when (glyph) { "left" -> 180f; "down" -> 90f; "up" -> -90f; else -> 0f }, 12f, 12f)
+                    line(9f, 6f, 15f, 12f)
+                    line(15f, 12f, 9f, 18f)
+                }
+                "like", "dislike" -> {
+                    canvas.drawCircle(12f, 12f, 9f, pen)
+                    line(9f, 9f, 9f, 10f)
+                    line(15f, 9f, 15f, 10f)
+                    if (glyph == "like") canvas.drawArc(8f, 11f, 16f, 17f, 10f, 160f, false, pen)
+                    else canvas.drawArc(8f, 14f, 16f, 20f, 200f, 140f, false, pen)
+                }
+                "history", "timer" -> {
+                    canvas.drawArc(4f, 4f, 21f, 21f, if (glyph == "history") 210f else 0f,
+                        if (glyph == "history") 315f else 360f, false, pen)
+                    line(12f, 7f, 12f, 12f)
+                    line(12f, 12f, 16f, 14f)
+                    if (glyph == "history") {
+                        line(3f, 5f, 3f, 10f)
+                        line(3f, 10f, 8f, 10f)
+                    } else line(9f, 1f, 15f, 1f)
+                }
+                "volume" -> {
+                    polygon(3f, 9f, 7f, 9f, 12f, 5f, 12f, 19f, 7f, 15f, 3f, 15f)
+                    canvas.drawArc(9f, 5f, 21f, 19f, -54f, 108f, false, pen)
+                }
+                "mix" -> for (i in 0..2) {
+                    val y = 5f + i * 7
+                    val x = if (i == 1) 15f else 8f
+                    line(3f, y, x-2f, y)
+                    line(x+2f, y, 21f, y)
+                    canvas.drawCircle(x, y, 2f, pen)
+                }
+                "check" -> {
+                    line(5f, 12f, 10f, 17f)
+                    line(10f, 17f, 19f, 7f)
+                }
+            }
+            canvas.restore()
+        }
+    }
+
+    private fun ripple(fill: Int, radius: Int) = android.graphics.drawable.RippleDrawable(
+        ColorStateList.valueOf(0x30FFFFFF), background(fill, radius), background(Color.WHITE, radius)
+    )
+
+    private fun icon(glyph: String, label: String, action: () -> Unit = {}) = IconButton(glyph, label, accent).apply {
+        background = ripple(surface, 40)
+        setOnClickListener { action() }
+    }
+
+    private fun transport() = IconButton("play", "再生", canvas).apply {
+        background = ripple(accent, 80)
+        setOnClickListener { togglePlayback() }
+    }
+
+    private fun auxiliary(glyph: String, label: String, action: () -> Unit) = column().apply {
+        gravity = Gravity.CENTER
+        minimumHeight = dp(64)
+        minimumWidth = dp(64)
+        background = ripple(Color.TRANSPARENT, 12)
+        isFocusable = true
+        contentDescription = label
+        addView(IconButton(glyph, label, accent).apply {
+            background = this@MainActivity.background(surface, 28)
+            isFocusable = false
+            isClickable = false
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }, square(42))
+        addView(text(label, 12f, quiet).apply {
+            gravity = Gravity.CENTER
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        })
+        accessibilityDelegate = object : View.AccessibilityDelegate() {
+            override fun onInitializeAccessibilityNodeInfo(host: View, info: android.view.accessibility.AccessibilityNodeInfo) {
+                super.onInitializeAccessibilityNodeInfo(host, info)
+                info.className = Button::class.java.name
+            }
+        }
+        setOnClickListener {
+            performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK)
+            action()
         }
     }
 
     private fun playerPage() {
-        page.addView(row().apply {
-            gravity = Gravity.CENTER
-            addView(flat(if (selected == Mode.Focus) "Focus  ━" else "Focus") { changeMode(Mode.Focus) })
-            addView(flat(if (selected == Mode.Sleep) "Sleep  ━" else "Sleep") { changeMode(Mode.Sleep) })
-        })
-        val visual = FrameLayout(this).apply {
-            background = background(surface, 180)
-            contentDescription = "音響レイヤーの配合を表す静かな波紋"
+        val tabs = FrameLayout(this)
+        val choices = row()
+        Mode.entries.forEach { mode ->
+            choices.addView(flat(mode.title) { changeMode(mode) }.apply {
+                isSelected = selected == mode
+                setTextColor(if (isSelected) ink else quiet)
+            }, LinearLayout.LayoutParams(0, dp(48), 1f))
         }
-        val rings = SoundVisualization(this)
+        tabs.addView(choices)
+        val underline = View(this).apply { setBackgroundColor(accent) }
+        tabs.addView(underline, FrameLayout.LayoutParams(dp(42), dp(2), Gravity.BOTTOM or Gravity.LEFT))
+        val oldMode = shownMode
+        shownMode = selected
+        tabs.post {
+            fun offset(mode: Mode) = tabs.width * (if (mode == Mode.Focus) .25f else .75f) - dp(21)
+            underline.translationX = offset(oldMode)
+            if (motion && oldMode != selected) underline.animate().translationX(offset(selected)).setDuration(220).start()
+            else underline.translationX = offset(selected)
+        }
+        page.addView(tabs, LinearLayout.LayoutParams(dp(200), dp(50)).apply { gravity = Gravity.CENTER })
+        val visual = FrameLayout(this)
+        val rings = SoundVisualization()
+        visualizer = rings
+        rings.refresh(PlaybackService.current?.takeIf { it.active && it.mode == selected }?.playing == true, values())
         visual.addView(rings, FrameLayout.LayoutParams(-1, -1))
-        play = button("再生", true) { togglePlayback() }.apply {
-            background = background(accent, 80)
-            textSize = 17f
-        }
-        visual.addView(play, FrameLayout.LayoutParams(dp(92), dp(92), Gravity.CENTER))
-        page.addView(visual, LinearLayout.LayoutParams(dp(240), dp(240)).apply { gravity = Gravity.CENTER; topMargin = dp(8) })
-        page.addView(text(if (selected == Mode.Focus) "集中のための持続音" else "入眠前の静けさ", 22f).apply {
-            gravity = Gravity.CENTER; setPadding(0, dp(16), 0, dp(4))
-        })
+        visual.addView(play, FrameLayout.LayoutParams(dp(84), dp(84), Gravity.CENTER))
+        page.addView(visual, LinearLayout.LayoutParams(-1, dp(208)).apply { topMargin = dp(4) })
         status.gravity = Gravity.CENTER
         page.addView(status)
         page.addView(row().apply {
             gravity = Gravity.CENTER
-            addView(dislike); addView(flat("タイマー") { navigate(Screen.SESSION) }); addView(like)
+            setPadding(0, dp(12), 0, 0)
+            weighted(dislike, auxiliary("timer", "タイマー") { navigate(Screen.SESSION) }, like)
         })
-        feedbackView = text(feedback.orEmpty(), 12f, quiet).apply { gravity = Gravity.CENTER; accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE }
+        feedbackView = text(feedback.orEmpty(), 12f, quiet).apply {
+            gravity = Gravity.CENTER
+            minHeight = dp(22)
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        }
         page.addView(feedbackView)
-        slider(page, "マスター音量", 15, values()[15].toInt())
+        val volume = values()[15].toInt()
+        val amount = number("$volume%")
         page.addView(row().apply {
-            addView(text("SOUND MIX", 13f, quiet).apply { letterSpacing = .1f }, LinearLayout.LayoutParams(0, -2, 1f))
-            addView(flat("調整 ›") { navigate(Screen.QUICK) })
-            addView(flat("編集 ›") { navigate(Screen.MIX) })
+            addView(IconButton("volume", "", quiet).apply {
+                background = null
+                isClickable = false
+                isFocusable = false
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            }, square(36))
+            addView(seek("マスター音量", 15, volume, 0) { amount.text = "$it%" },
+                LinearLayout.LayoutParams(0, dp(48), 1f))
+            amount.gravity = Gravity.END
+            addView(amount, LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(8) })
         })
-        page.addView(row().apply {
-            labels().forEachIndexed { i, label ->
-                val v = values()[i].toInt()
-                addView(column().apply {
-                    addView(text(label, 13f, quiet)); addView(text("$v%", 18f).apply { setPadding(0, dp(5), 0, dp(5)) })
-                    addView(View(this@MainActivity).apply { setBackgroundColor(accent); alpha = .25f + .75f * v / 100f }, LinearLayout.LayoutParams(-1, dp(3)))
-                }, LinearLayout.LayoutParams(0, -2, 1f).apply { if (i > 0) marginStart = dp(16) })
-            }
-        })
+        val mix = column().apply {
+            setPadding(dp(16), dp(8), dp(16), dp(16))
+            background = ripple(surface, 14)
+            isFocusable = true
+            setOnClickListener { navigate(Screen.QUICK) }
+            addView(row().apply {
+                addView(text("Sound Mix", 17f), LinearLayout.LayoutParams(0, -2, 1f))
+                addView(IconButton("mix", "", accent).apply {
+                    background = null
+                    isClickable = false
+                    isFocusable = false
+                    importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                }, square(40))
+            })
+            addView(row().apply {
+                gravity = Gravity.TOP
+                labels().forEachIndexed { i, label ->
+                    val v = values()[i].toInt()
+                    addView(column().apply {
+                        addView(text(label, 13f, quiet)); addView(number("$v%", 18f))
+                        addView(android.widget.ProgressBar(this@MainActivity, null, android.R.attr.progressBarStyleHorizontal).apply {
+                            progressDrawable = track()
+                            max = 100
+                            progress = v
+                            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                        }, LinearLayout.LayoutParams(-1, dp(3)).apply { topMargin = dp(8) })
+                    }, LinearLayout.LayoutParams(0, -2, 1f).apply { if (i > 0) marginStart = dp(12) })
+                }
+            })
+            contentDescription = "Sound Mix、Quick Mixを開く。 " +
+                labels().mapIndexed { i, label -> "$label ${values()[i].toInt()}%" }.joinToString("、")
+        }
+        page.addView(mix, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(12) })
     }
 
-    private inner class SoundVisualization(context: android.content.Context) : View(context) {
-        private val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG)
-        override fun onDraw(canvas: android.graphics.Canvas) {
-            super.onDraw(canvas)
-            val v = values()
-            paint.style = android.graphics.Paint.Style.STROKE
-            paint.strokeWidth = dp(1).toFloat()
-            for (i in 0..2) {
-                paint.color = accent
-                paint.alpha = (30 + v[i] * .55).toInt().coerceIn(0, 110)
-                canvas.drawCircle(width / 2f, height / 2f, dp(57 + i * 18).toFloat(), paint)
+    private inner class SoundVisualization : View(this@MainActivity) {
+        private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
+        private val contour = Path()
+        private val mix = FloatArray(4)
+        private var running = false
+        private var phase = 0.0
+
+        fun refresh(playing: Boolean, values: DoubleArray) {
+            var changed = running != playing
+            running = playing
+            for (i in mix.indices) {
+                val value = (values[if (i == 3) 15 else i] / 100).toFloat()
+                changed = changed || value != mix[i]
+                mix[i] = value
             }
+            if (changed) invalidate()
+        }
+
+        override fun onDraw(canvas: android.graphics.Canvas) {
+            val radius = minOf(width, height) * .46
+            if (radius <= 0) return
+            paint.strokeWidth = resources.displayMetrics.density
+            if (running && motion) phase += if (selected == Mode.Sleep) .014 else .023
+            for (i in 0..4) {
+                val level = mix[i % 3]
+                val amplitude = (1.25 + level * 3.2) * resources.displayMetrics.density
+                val base = radius * (.53 + i * .115)
+                contour.rewind()
+                for (j in 0..72) {
+                    val angle = j * (2 * Math.PI / 72)
+                    val drift = phase * mix[3]
+                    val r = base + amplitude * (.68 * kotlin.math.sin(3 * angle + i * .67 + drift) +
+                        .32 * kotlin.math.sin(5 * angle - drift * .7 + i))
+                    val x = (width / 2.0 + r * kotlin.math.cos(angle)).toFloat()
+                    val y = (height / 2.0 + r * kotlin.math.sin(angle)).toFloat()
+                    if (j == 0) contour.moveTo(x, y) else contour.lineTo(x, y)
+                }
+                contour.close()
+                paint.color = accent
+                paint.alpha = ((91 - 14 * i) * (.5 + level * .5) * if (running) 1.0 else .65).toInt()
+                canvas.drawPath(contour, paint)
+            }
+            if (running && mix[3] > 0f && isShown && windowVisibility == VISIBLE && motion) postInvalidateDelayed(66)
         }
     }
 
     private fun sessionPage() {
-        page.addView(text("現在の再生セッション", 14f, quiet).apply { setPadding(0, dp(20), 0, dp(12)) })
-        if (selected == Mode.Sleep) page.addView(flat("導入時間　${store.intro}分　›") {
-            choose("導入時間（次回の再生から）", introOptions.map { "${it}分" }, introOptions.indexOf(store.intro)) { store.intro = introOptions[it]; render(0) }
-        })
+        group("終了タイマー")
         val timer = store.timer(selected)
-        page.addView(flat("終了タイマー　${if (timer == 0) "なし" else "${timer}分"}　›") {
-            choose("終了タイマー", timerOptions.map { if (it == 0) "なし" else "${it}分" } + "任意の時間", timerOptions.indexOf(timer)) {
-                if (it == timerOptions.size) {
-                    val input = EditText(this).apply { inputType = InputType.TYPE_CLASS_NUMBER; hint = "分（1〜1440）" }
-                    AlertDialog.Builder(this).setTitle("任意の終了時間").setView(input).setNegativeButton("キャンセル", null)
-                        .setPositiveButton("設定") { _, _ ->
-                            input.text.toString().toIntOrNull()?.takeIf { minutes -> minutes in 1..1440 }?.let { minutes -> setTimer(minutes) }
-                        }.show()
-                } else setTimer(timerOptions[it])
+        page.addView(number(if (timer == 0) "なし" else "${timer}分", 23f))
+        timerOptions.chunked(3).forEach { times ->
+            page.addView(row().apply {
+                weighted(*times.map { minutes ->
+                    button(if (minutes == 0) "なし" else "${minutes}分", timer == minutes) {
+                        setTimer(minutes)
+                    }.apply { isSelected = timer == minutes }
+                }.toTypedArray())
+            }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
+        }
+        page.addView(flat("任意の時間を設定") {
+            val input = EditText(this).apply { inputType = InputType.TYPE_CLASS_NUMBER; hint = "分（1〜1440）" }
+            val dialog = AlertDialog.Builder(this).setTitle("任意の終了時間").setView(input)
+                .setNegativeButton("キャンセル", null).setPositiveButton("設定", null).show()
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                val minutes = input.text.toString().toIntOrNull()
+                if (minutes != null && minutes in 1..1440) {
+                    dialog.dismiss()
+                    setTimer(minutes)
+                } else input.error = "1〜1440分で入力してください"
             }
         })
-        page.addView(text("タイマーは最後の20秒でフェードアウトします。", 14f, quiet).apply { setPadding(0, dp(12), 0, dp(24)) })
-        page.addView(flat("‹ 履歴") { navigate(Screen.HISTORY) })
+        if (selected == Mode.Sleep) {
+            group("導入時間")
+            page.addView(button("${store.intro}分　›") {
+                choose("導入時間（次回の再生から）", introOptions.map { "${it}分" }, introOptions.indexOf(store.intro)) {
+                    store.intro = introOptions[it]
+                    render(0)
+                }
+            })
+        }
     }
 
     private fun setTimer(minutes: Int) {
@@ -367,6 +664,7 @@ class MainActivity : Activity() {
     }
 
     override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+        if (moving) return true
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 touchX = event.rawX; touchY = event.rawY
@@ -391,112 +689,178 @@ class MainActivity : Activity() {
 
     @Deprecated("Platform back navigation")
     override fun onBackPressed() {
-        if (screen != Screen.PLAYER) navigate(Screen.PLAYER) else super.onBackPressed()
+        if (screen != Screen.PLAYER) navigate(Screen.entries[screen.ordinal + if (screen.ordinal < Screen.PLAYER.ordinal) 1 else -1]) else super.onBackPressed()
     }
 
     private fun quickPage() {
-        page.addView(text("主要レイヤーの配合", 14f, quiet).apply { setPadding(0, dp(20), 0, dp(12)) })
-        labels().forEachIndexed { i, label -> slider(page, label, i, values()[i].toInt()) }
-        page.addView(flat("すべてのレイヤーを編集　›") { navigate(Screen.MIX) })
+        group("主要レイヤー")
+        labels().forEachIndexed { i, label -> layer(label, i) }
+
     }
 
-    private fun group(title: String) { page.addView(heading(title).apply { setPadding(0, dp(24), 0, dp(8)) }) }
-    private fun layer(title: String, description: String, index: Int, details: (() -> Unit)? = null) {
-        val value = values()[index].toInt()
-        val line = row()
-        line.addView(column().apply {
-            alpha = if (value == 0) .55f else 1f
-            addView(text(title, 16f)); addView(text(description, 13f, quiet))
-        }, LinearLayout.LayoutParams(0, -2, 1f))
-        if (details != null) line.addView(flat(if (index in expandedLayers) "詳細 ∧" else "詳細 ∨") {
-            if (!expandedLayers.add(index)) expandedLayers.remove(index)
-            render(0)
-        })
-        page.addView(line)
-        slider(page, "配合", index, value)
-        if (index in expandedLayers) details?.invoke()
+    private fun group(title: String) {
+        page.addView(heading(title).apply { setPadding(0, dp(24), 0, dp(8)) })
     }
+
+    private fun layer(title: String, index: Int, details: (LinearLayout.() -> Unit)? = null) {
+        val container = column()
+        page.addView(container)
+        val detailPanel = details?.let { content ->
+            column().apply {
+                setPadding(dp(14), 0, dp(8), dp(8))
+                background = this@MainActivity.background(surface, 8)
+                content()
+                visibility = if (index in expandedLayers) View.VISIBLE else View.GONE
+            }
+        }
+        val toggle = detailPanel?.let { panel ->
+            icon(if (index in expandedLayers) "up" else "down", "$title の詳細").apply {
+                setOnClickListener {
+                    val expanded = expandedLayers.add(index)
+                    if (!expanded) expandedLayers.remove(index)
+                    if (motion) android.transition.TransitionManager.beginDelayedTransition(
+                        container, android.transition.AutoTransition().setDuration(170)
+                    )
+                    panel.visibility = if (expanded) View.VISIBLE else View.GONE
+                    update(if (expanded) "up" else "down",
+                        if (expanded) "$title の詳細を閉じる" else "$title の詳細を開く")
+                }
+            }
+        }
+        slider(container, title, index, values()[index].toInt(), trailing = toggle)
+        if (detailPanel != null) container.addView(detailPanel)
+    }
+
     private fun mixPage() {
         group("主要レイヤー")
-        labels().forEachIndexed { i, title -> layer(title, "音の基礎となるレイヤー", i) }
+        labels().forEachIndexed { i, title -> layer(title, i) }
         group("追加レイヤー")
-        layer("低音ビート", "周期的な低音", 3) {
-            slider(page, "テンポ", 4, values()[4].toInt(), 6, " BPM")
-            slider(page, "アタック", 5, values()[5].toInt())
-            slider(page, "タイトさ", 6, values()[6].toInt())
-            page.addView(flat("パターン　${patterns[values()[16].toInt()]}　›") {
+        layer("低音ビート", 3) {
+            slider(this, "テンポ", 4, values()[4].toInt(), 6, " BPM")
+            slider(this, "アタック", 5, values()[5].toInt())
+            slider(this, "タイトさ", 6, values()[6].toInt())
+            addView(flat("パターン　${patterns[values()[16].toInt()]}　›") {
                 choose("ビートパターン", patterns, values()[16].toInt()) { update(16, it.toDouble()); render(0) }
             })
         }
-        layer("さざなみ", "緩やかな波の質感", 7)
-        layer("Lo-fiクラックル", "柔らかな粒の質感", 8) { slider(page, "柔らかさ", 14, values()[14].toInt()) }
-        layer("鳥のさえずり", "散発的な鳥の声", 9)
-        layer("ざわつき", "背景の動き", 10)
+        layer("さざなみ", 7)
+        layer("Lo-fiクラックル", 8) { slider(this, "柔らかさ", 14, values()[14].toInt()) }
+        layer("鳥のさえずり", 9)
+        layer("ざわつき", 10)
         group("空間・時間変化")
         slider(page, "イベントの多動度", 11, values()[11].toInt())
         slider(page, "左右の揺れ幅", 12, values()[12].toInt())
         slider(page, "左右移動の速さ", 13, values()[13].toInt())
-        page.addView(flat("実験モード　${if (values()[17] > 0) "オン" else "オフ"}") { update(17, if (values()[17] > 0) 0.0 else 1.0); render(0) })
+        page.addView(flat("実験モード　${if (values()[17] > 0) "オン" else "オフ"}") {
+            update(17, if (values()[17] > 0) 0.0 else 1.0)
+            render(0)
+        })
     }
+
     private fun historyPage() {
         val records = store.history().asReversed()
-        page.addView(text("評価の記録", 14f, quiet).apply { setPadding(0, dp(24), 0, dp(8)) })
-        if (records.isEmpty()) page.addView(text("評価はまだありません。", 16f, quiet))
-        records.forEach { record ->
-            page.addView(flat("${Mode.from(record.optString("mode")).title}　${if (record.optInt("sign") > 0) "好き" else "苦手"}　${record.optString("time").take(16).replace('T', ' ')}　›") { editRating(record) })
-        }
-        page.addView(flat("JSONを書き出す") {
-            @Suppress("DEPRECATION")
-            startActivityForResult(Intent(Intent.ACTION_CREATE_DOCUMENT).apply { addCategory(Intent.CATEGORY_OPENABLE); type = "application/json"; putExtra(Intent.EXTRA_TITLE, "noizient.json") }, 1)
-        })
-        page.addView(flat("Session　›") { navigate(Screen.SESSION) })
-    }
-    private fun rebuildMixer() { if (::root.isInitialized) render(0) }
-
-    private fun slider(container: LinearLayout, title: String, index: Int, value: Int, min: Int = 0, unit: String = "%") {
-        val amount = text("$value$unit", 15f, quiet)
-        container.addView(row().apply {
-            setPadding(0, dp(8), 0, 0)
-            addView(text(title), LinearLayout.LayoutParams(0, -2, 1f))
-            addView(amount)
-        })
-        val bar = SeekBar(this).apply {
-            this.min = min
-            max = 100
-            progress = value
-            keyProgressIncrement = 1
-            thumb = null
-            splitTrack = false
-            tickMark = null
-            background = null
-            setPadding(0, 0, 0, 0)
-            minimumHeight = dp(48)
-            val track = this@MainActivity.background(border, 1).apply { setSize(dp(1), dp(4)) }
-            val fill = this@MainActivity.background(accent, 1).apply { setSize(dp(1), dp(4)) }
-            progressDrawable = LayerDrawable(arrayOf(track, ClipDrawable(fill, Gravity.START, ClipDrawable.HORIZONTAL))).apply {
-                setId(0, android.R.id.background)
-                setId(1, android.R.id.progress)
-                for (layer in 0..1) {
-                    setLayerHeight(layer, dp(4))
-                    setLayerGravity(layer, Gravity.FILL_HORIZONTAL or Gravity.CENTER_VERTICAL)
-                }
-            }
-            progress = min
-            progress = value
-            contentDescription = title
-            setOnFocusChangeListener { view, focused ->
-                view.background = if (focused) this@MainActivity.background(Color.TRANSPARENT, 6, accent) else null
-            }
-            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                override fun onStartTrackingTouch(seekBar: SeekBar) = Unit
-                override fun onStopTrackingTouch(seekBar: SeekBar) = Unit
-                override fun onProgressChanged(seekBar: SeekBar, progress: Int, fromUser: Boolean) {
-                    amount.text = "$progress$unit"
-                    if (fromUser) update(index, progress.toDouble())
-                }
+        if (records.isEmpty()) page.addView(column().apply {
+            gravity = Gravity.CENTER
+            setPadding(0, dp(42), 0, dp(24))
+            addView(IconButton("history", "", accent).apply {
+                background = this@MainActivity.background(surface, 32)
+                isClickable = false
+                isFocusable = false
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            }, square(58))
+            addView(text("まだ評価の記録がありません", 17f).apply {
+                gravity = Gravity.CENTER
+                setPadding(0, dp(16), 0, dp(6))
             })
+            addView(text("再生中に「好き」「苦手」を選ぶと、ここに記録されます。", 14f, quiet).apply { gravity = Gravity.CENTER })
+        })
+        records.forEach { record ->
+            val mode = Mode.from(record.optString("mode"))
+            val mix = record.optJSONArray("mix")
+            val date = record.optString("time").take(16).replace('T', ' ')
+            val rating = if (record.optInt("sign") > 0) "好き" else "苦手"
+            page.addView(column().apply {
+                setPadding(dp(12), dp(12), dp(12), dp(12))
+                background = ripple(surface, 10)
+                isFocusable = true
+                setOnClickListener { editRating(record) }
+                addView(text("${mode.title}　$rating", 16f))
+                addView(text(date, 13f, quiet))
+                val recordedPhase = when (record.optString("phase")) {
+                    "intro" -> "導入"
+                    "background" -> "安定"
+                    "continuous" -> "連続"
+                    else -> ""
+                }
+                val levels = mixLabels(mode).mapIndexed { i, label -> "$label ${mix?.optInt(i) ?: 0}%" }
+                addView(text((listOf(recordedPhase).filter(String::isNotEmpty) + levels).joinToString("　"), 13f, quiet))
+            }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
         }
-        container.addView(bar, LinearLayout.LayoutParams(-1, dp(48)))
+        page.addView(flat(if (records.isEmpty()) "設定をJSONで書き出す" else "JSONを書き出す") {
+            @Suppress("DEPRECATION")
+            startActivityForResult(Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = "application/json"
+                putExtra(Intent.EXTRA_TITLE, "noizient.json")
+            }, 1)
+        })
+    }
+
+    private fun rebuildMixer() { if (::root.isInitialized && !moving) render(0) }
+
+    private fun number(value: String, size: Float = 15f) = text(value, size).apply {
+        fontFeatureSettings = "tnum"
+    }
+
+    private fun track() = LayerDrawable(arrayOf(
+        background(border, 2), ClipDrawable(background(accent, 2), Gravity.START, ClipDrawable.HORIZONTAL)
+    )).apply {
+        setId(0, android.R.id.background)
+        setId(1, android.R.id.progress)
+        for (layer in 0..1) {
+            setLayerHeight(layer, dp(3))
+            setLayerGravity(layer, Gravity.FILL_HORIZONTAL or Gravity.CENTER_VERTICAL)
+        }
+    }
+
+    private fun slider(container: LinearLayout, title: String, index: Int, value: Int, min: Int = 0,
+                       unit: String = "%", trailing: View? = null) {
+        val amount = number("$value$unit")
+        val name = text(title, color = if (value == 0) quiet else ink)
+        container.addView(row().apply {
+            addView(name, LinearLayout.LayoutParams(0, -2, 1f))
+            addView(amount)
+            if (trailing != null) addView(trailing, square(48).apply { marginStart = dp(4) })
+        })
+        val slider = seek(title, index, value, min) {
+            amount.text = "$it$unit"
+            name.setTextColor(if (it == 0) quiet else ink)
+        }
+        container.addView(slider, LinearLayout.LayoutParams(-1, dp(48)))
+    }
+
+    private fun seek(title: String, index: Int, value: Int, minimum: Int, onValue: (Int) -> Unit) = SeekBar(this).apply {
+        min = minimum
+        max = 100
+        keyProgressIncrement = 1
+        thumb = this@MainActivity.background(accent, 6).apply { setSize(dp(11), dp(11)) }
+        thumbOffset = dp(5)
+        splitTrack = false
+        tickMark = null
+        background = ripple(Color.TRANSPARENT, 8)
+        setPadding(dp(6), 0, dp(6), 0)
+        minimumHeight = dp(48)
+        progressDrawable = track()
+        progress = value
+        contentDescription = title
+        setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onStartTrackingTouch(seekBar: SeekBar) = Unit
+            override fun onStopTrackingTouch(seekBar: SeekBar) = Unit
+            override fun onProgressChanged(seekBar: SeekBar, progress: Int, fromUser: Boolean) {
+                onValue(progress)
+                if (fromUser) update(index, progress.toDouble())
+            }
+        })
     }
 
     private fun update(index: Int, value: Double) {
@@ -517,7 +881,7 @@ class MainActivity : Activity() {
         selected = mode
         store.mode = mode
         feedback = null
-        buildPage()
+        render(0)
         if (wasPlaying) queue(mode) else PlaybackService.current?.end()
     }
 
@@ -555,29 +919,6 @@ class MainActivity : Activity() {
                 .putExtra("intro", record.optInt("introSeconds") / 60)
         }
         startForegroundService(intent)
-    }
-
-    private fun showHistory() {
-        val records = store.history().asReversed()
-        val positive = records.count { it.optInt("sign") > 0 }
-        val title = "履歴　好き $positive 件・苦手 ${records.size - positive} 件"
-        val labels = records.map {
-            val mode = Mode.from(it.optString("mode"))
-            val rating = if (it.optInt("sign") > 0) "好き" else "苦手"
-            "${mode.title}　$rating　${it.optString("time").take(16).replace('T', ' ')}"
-        }
-        val dialog = AlertDialog.Builder(this).setTitle(title)
-            .setNeutralButton("JSONを書き出す") { _, _ ->
-                @Suppress("DEPRECATION")
-                startActivityForResult(Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
-                    addCategory(Intent.CATEGORY_OPENABLE)
-                    type = "application/json"
-                    putExtra(Intent.EXTRA_TITLE, "noizient.json")
-                }, 1)
-            }.setNegativeButton("閉じる", null)
-        if (records.isEmpty()) dialog.setMessage("評価はまだありません。")
-        else dialog.setItems(labels.toTypedArray()) { _, index -> editRating(records[index]) }
-        dialog.show()
     }
 
     private fun editRating(record: JSONObject) {
