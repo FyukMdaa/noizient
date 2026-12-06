@@ -21,6 +21,6 @@ gradle :app:assembleDebug :app:lintDebug
 
 ## 実装
 
-- Kotlinの画面はKarutaUIの平面的なカード、状態が分かる操作ラベル、ノブのない標準SeekBarを使用します。広幅端末では追加レイヤーを右側に表示します。
+- Kotlinの画面はPlayer、Session、Quick Mix、Sound Mix、評価履歴を分け、KarutaUIの空間的な遷移と標準SeekBarを使用します。音声は画面と独立したサービスが保持します。
 - 音声はOboe/AAudioのfloatステレオストリームで生成します。`assets/focus.bin` と `assets/sleep.bin` は、添付HTMLの周波数・位相・帯域メタデータをリトルエンディアンのfloat64で並べ、続けてbase64から展開したuint8のプロファイルを格納しています。
 - ホストテストは44.1/48 kHzの両レートでレンダリングし、データ寸法、ループ位置、同じシードでの再現性、追加レイヤー無効時の出力を確認します。

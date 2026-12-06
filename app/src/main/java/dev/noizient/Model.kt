@@ -43,7 +43,7 @@ internal class Store(context: Context) {
         get() = storage.getInt("intro", 10).takeIf { it in introOptions } ?: 10
         set(value) { storage.edit().putInt("intro", value).apply() }
 
-    fun timer(mode: Mode) = storage.getInt("timer-${mode.key}", 0).takeIf { it in timerOptions } ?: 0
+    fun timer(mode: Mode) = storage.getInt("timer-${mode.key}", 0).coerceIn(0, 1440)
     fun timer(mode: Mode, value: Int) { storage.edit().putInt("timer-${mode.key}", value).apply() }
     fun values(mode: Mode) = controls.getValue(mode).copyOf()
     fun value(mode: Mode, index: Int, value: Double) {
