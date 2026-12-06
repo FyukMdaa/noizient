@@ -224,7 +224,7 @@ class MainActivity : Activity() {
         val previous = if (root.childCount > 0) root.getChildAt(root.childCount - 1) else null
         val scroll = ScrollView(this).apply { isFillViewport = true; setBackgroundColor(canvas) }
         page = column().apply { setPadding(dp(24), dp(8), dp(24), dp(24)) }
-        scroll.addView(page, ScrollView.LayoutParams(-1, -2))
+        scroll.addView(page, FrameLayout.LayoutParams(-1, -2))
         root.addView(scroll)
         if (previous != null && direction != 0) {
             val distance = resources.displayMetrics.widthPixels.toFloat()
